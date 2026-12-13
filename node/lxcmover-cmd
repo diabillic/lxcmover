@@ -1,0 +1,628 @@
+#!/usr/bin/python3
+"""Forced command for the LXC Mover agent's SSH key on every Proxmox node.
+
+authorized_keys pins the agent's key to this script (command="/usr/local/sbin/lxcmover-cmd",restrict),
+so the agent can ask for exactly these operations and nothing else. Every command prints one JSON
+object on stdout:
+
+  cluster-status                                  cluster quorum, offline nodes, nodes, guests, reboot lock
+  list-backups VMID STORAGE                       backups for VMID on STORAGE, sorted newest-first
+  restore-failover FVMID OVMID ONODE VOLID STOR   restore PBS/backup into failover LXC 700-799 and start it
+  guest-status VMID                               running status, uptime, tags, and IPv4 (if running LXC)
+  stop-failover FVMID                             gracefully stop a failover-tagged LXC (700-799)
+  export-state FVMID AGENT_NAME                   tar.gz+base64 export of agent state dir from failover LXC
+  import-state OVMID AGENT_NAME                   validate+extract base64 tar.gz from stdin into origin LXC
+  destroy-failover FVMID                          stop (if running) and purge a failover-tagged LXC (700-799)
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import io
+import ipaddress
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tarfile
+import time
+from datetime import datetime, timezone
+from pathlib import PurePosixPath
+
+REBOOT_LOCK = "/etc/pve/janitor-reboot.lock"  # "<epoch seconds> <node>"
+REBOOT_LOCK_SECONDS = 600
+ORIGIN_MIN = 200
+ORIGIN_MAX = 299
+FAILOVER_MIN = 700
+FAILOVER_MAX = 799
+FAILOVER_OFFSET = 500
+MAX_STATE_BYTES = 50 * 1024 * 1024  # 50 MiB compressed limit
+MAX_B64_CHARS = (MAX_STATE_BYTES * 4 // 3) + 4096
+MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024  # 256 MiB uncompressed tar bomb guard
+IP_WAIT_SECONDS = 30
+IP_POLL_INTERVAL = 2
+
+VMID_RE = r"[1-9]\d{2,8}"
+STORAGE_RE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+NODE_RE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+VOLID_RE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}:backup/[A-Za-z0-9._/:+-]+"
+AGENT_NAME_RE = r"[a-z0-9][a-z0-9-]{0,62}"
+
+
+class Refused(Exception):
+    pass
+
+
+def run(
+    cmd: list[str],
+    timeout: int = 600,
+    stdout_only: bool = False,
+    input_bytes: bytes | None = None,
+) -> tuple[int, str]:
+    """Run a local Proxmox command; stdout_only omits stderr on success (clean JSON/listing)."""
+    env = {**os.environ, "LC_ALL": "C", "DEBIAN_FRONTEND": "noninteractive"}
+    if input_bytes is not None:
+        p = subprocess.run(cmd, input=input_bytes, capture_output=True, timeout=timeout, env=env)
+        stdout = p.stdout.decode("utf-8", errors="replace")
+        stderr = p.stderr.decode("utf-8", errors="replace")
+        return p.returncode, stdout if stdout_only and p.returncode == 0 else stdout + stderr
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+    return p.returncode, p.stdout if stdout_only and p.returncode == 0 else p.stdout + p.stderr
+
+
+def pvesh(path: str, timeout: int = 60):
+    rc, out = run(["pvesh", "get", path, "--output-format", "json"], timeout, stdout_only=True)
+    if rc != 0:
+        raise Refused(f"pvesh {path} failed: {out.strip()[-300:]}")
+    return json.loads(out)
+
+
+def _resources(kind: str) -> list[dict]:
+    rc, out = run(["pvesh", "get", "/cluster/resources", "--type", kind, "--output-format", "json"], 60, stdout_only=True)
+    if rc != 0:
+        raise Refused(f"pvesh failed: {out.strip()[-300:]}")
+    return json.loads(out)
+
+
+def quorum() -> tuple[bool, list[str]]:
+    """Whether the cluster is quorate, and which nodes are offline."""
+    rc, out = run(["pvecm", "status"], 60)
+    quorate = bool(re.search(r"^Quorate:\s+Yes", out, re.M))
+    offline = [n["name"] for n in pvesh("/cluster/status") if n.get("type") == "node" and not n.get("online")]
+    return quorate, offline
+
+
+def _parse_tags(raw) -> list[str]:
+    if not raw:
+        return []
+    return [t.strip() for t in re.split(r"[;,\s]+", str(raw)) if t.strip()]
+
+
+def _first_ipv4(text: str) -> str:
+    for tok in text.split():
+        try:
+            addr = ipaddress.IPv4Address(tok)
+        except ValueError:
+            continue
+        if not addr.is_loopback:
+            return str(addr)
+    return ""
+
+
+def guest_type(vmid: str) -> str:
+    if os.path.exists(f"/etc/pve/local/lxc/{vmid}.conf"):
+        return "lxc"
+    if os.path.exists(f"/etc/pve/local/qemu-server/{vmid}.conf"):
+        return "qemu"
+    raise Refused(f"guest {vmid} is not on node {socket.gethostname()}")
+
+
+def tool(kind: str) -> str:
+    return "pct" if kind == "lxc" else "qm"
+
+
+def guest_running(vmid: str, kind: str) -> bool:
+    rc, out = run([tool(kind), "status", vmid], 30)
+    return rc == 0 and "status: running" in out
+
+
+def guest_config(vmid: str, kind: str) -> dict[str, str]:
+    rc, out = run([tool(kind), "config", vmid], 30)
+    if rc != 0:
+        raise Refused(f"couldn't read the config of {vmid}: {out.strip()[-200:]}")
+    cfg = {}
+    for line in out.splitlines():
+        if line.startswith("["):  # snapshot sections follow current config
+            break
+        k, sep, v = line.partition(": ")
+        if sep:
+            cfg[k] = v
+    return cfg
+
+
+def _guest_ip(vmid: str) -> str:
+    rc, out = run(["pct", "exec", vmid, "--", "hostname", "-I"], 15, stdout_only=True)
+    return _first_ipv4(out) if rc == 0 else ""
+
+
+def _require_failover_lxc(vmid: str) -> dict[str, str]:
+    num = int(vmid)
+    if not (FAILOVER_MIN <= num <= FAILOVER_MAX):
+        raise Refused(f"failover VMID {vmid} must be between {FAILOVER_MIN} and {FAILOVER_MAX}")
+    kind = guest_type(vmid)
+    if kind != "lxc":
+        raise Refused(f"guest {vmid} is {kind}, not an LXC")
+    cfg = guest_config(vmid, "lxc")
+    tags = {t.lower() for t in _parse_tags(cfg.get("tags"))}
+    if "failover" not in tags:
+        raise Refused(f"LXC {vmid} does not carry the 'failover' tag")
+    return cfg
+
+
+def _state_target(agent_name: str) -> tuple[str, str]:
+    """Return (container_dir, chown_spec) for an agent's persistent state."""
+    if agent_name == "uptime-kuma":
+        return "/opt/uptime-kuma/data", "1000:1000"
+    return f"/var/lib/{agent_name}", f"{agent_name}:{agent_name}"
+
+
+def _read_reboot_lock(nodes: list[dict], offline: list[str], now: float | None = None) -> dict:
+    """Read /etc/pve/janitor-reboot.lock; active if age < 600s and lock node is still rebooting."""
+    now = time.time() if now is None else now
+    try:
+        with open(REBOOT_LOCK, encoding="ascii") as fh:
+            parts = fh.read().split()
+        if len(parts) < 2:
+            return {"active": False, "age": None, "node": ""}
+        stamp, lock_node = float(parts[0]), parts[1]
+    except (OSError, ValueError):
+        return {"active": False, "age": None, "node": ""}
+
+    age = max(0, int(now - stamp))
+    if age >= REBOOT_LOCK_SECONDS:
+        return {"active": False, "age": age, "node": lock_node}
+
+    node_map = {n.get("node"): n for n in nodes}
+    info = node_map.get(lock_node)
+    if lock_node in offline or info is None or info.get("status") != "online":
+        active = True
+    else:
+        uptime = info.get("uptime")
+        # Still rebooting if uptime isn't reported yet or the node hasn't restarted since the lock was written.
+        active = uptime is None or uptime >= age
+    return {"active": active, "age": age, "node": lock_node}
+
+
+# --- commands ---
+
+def cluster_status() -> dict:
+    keep_guest = ("vmid", "name", "node", "type", "status", "tags", "template", "hastate",
+                  "cpu", "maxcpu", "mem", "maxmem", "uptime")
+    guests = [{k: r.get(k) for k in keep_guest} for r in _resources("vm")]
+    nodes = [{k: r.get(k) for k in ("node", "status", "cpu", "maxcpu", "mem", "maxmem", "uptime")}
+             for r in _resources("node")]
+    quorate, offline = quorum()
+    reboot_lock = _read_reboot_lock(nodes, offline)
+    return {
+        "node": socket.gethostname(),
+        "quorate": quorate,
+        "offline": offline,
+        "nodes": nodes,
+        "guests": guests,
+        "reboot_lock": reboot_lock,
+    }
+
+
+def _ctime_from_volid(volid: str) -> int:
+    # PBS: pbs:backup/ct/201/2026-04-01T02:00:05Z
+    m = re.search(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})Z\b", volid)
+    if m:
+        dt = datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    # vzdump: local:backup/vzdump-lxc-201-2026_04_01-02_00_05.tar.zst
+    m = re.search(r"(\d{4}_\d{2}_\d{2}-\d{2}_\d{2}_\d{2})", volid)
+    if m:
+        dt = datetime.strptime(m.group(1), "%Y_%m_%d-%H_%M_%S").replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    return 0
+
+
+def list_backups(vmid: str, storage: str) -> dict:
+    rc, out = run(["pvesm", "list", storage, "--vmid", vmid, "--content", "backup"], 120, stdout_only=True)
+    if rc != 0:
+        raise Refused(f"pvesm list failed: {out.strip()[-300:]}")
+    lines = [l for l in out.splitlines() if l.strip()]
+    backups = []
+    ctime_idx: int | None = None
+    size_idx: int = 3
+    for i, line in enumerate(lines):
+        cols = line.split()
+        if i == 0 and cols and cols[0].lower() == "volid":
+            lower = [c.lower() for c in cols]
+            if "size" in lower:
+                size_idx = lower.index("size")
+            if "ctime" in lower:
+                ctime_idx = lower.index("ctime")
+            continue
+        if not cols or ":" not in cols[0]:
+            continue
+        volid = cols[0]
+        size = int(cols[size_idx]) if size_idx < len(cols) and cols[size_idx].isdigit() else 0
+        if ctime_idx is not None and ctime_idx < len(cols) and cols[ctime_idx].isdigit():
+            ctime = int(cols[ctime_idx])
+        else:
+            ctime = _ctime_from_volid(volid)
+        backups.append({"volid": volid, "ctime": ctime, "size": size})
+    backups.sort(key=lambda b: (b["ctime"], b["volid"]), reverse=True)
+    return {"vmid": vmid, "storage": storage, "backups": backups}
+
+
+def restore_failover(failover_vmid: str, origin_vmid: str, origin_node: str, volid: str, storage: str) -> dict:
+    fnum, onum = int(failover_vmid), int(origin_vmid)
+    if not (FAILOVER_MIN <= fnum <= FAILOVER_MAX):
+        raise Refused(f"failover VMID {failover_vmid} must be between {FAILOVER_MIN} and {FAILOVER_MAX}")
+    if fnum != onum + FAILOVER_OFFSET:
+        raise Refused(f"failover VMID {failover_vmid} must equal origin VMID {origin_vmid} + {FAILOVER_OFFSET}")
+    if ".." in volid or not re.fullmatch(VOLID_RE, volid, re.ASCII):
+        raise Refused(f"invalid backup volume id {volid!r}")
+    backup_part = volid.split(":backup/", 1)[1]
+    if not (f"/ct/{origin_vmid}/" in f"/{backup_part}" or backup_part.startswith(f"vzdump-lxc-{origin_vmid}-")):
+        raise Refused(f"backup volume {volid!r} does not belong to origin LXC {origin_vmid}")
+
+    quorate, _ = quorum()
+    if not quorate:
+        raise Refused("cluster is not quorate; refusing restore-failover")
+
+    existing = {str(r.get("vmid")) for r in _resources("vm")}
+    if (failover_vmid in existing
+            or os.path.exists(f"/etc/pve/local/lxc/{failover_vmid}.conf")
+            or os.path.exists(f"/etc/pve/local/qemu-server/{failover_vmid}.conf")):
+        raise Refused(f"failover VMID {failover_vmid} already exists in the cluster")
+
+    rc, out = run([
+        "pct", "restore", failover_vmid, volid,
+        "--storage", storage,
+        "--unprivileged", "1",
+        "--onboot", "0",
+        "--start", "0",
+    ], 600)
+    if rc != 0:
+        raise Refused(f"pct restore {failover_vmid} failed: {out.strip()[-300:]}")
+
+    tags = f"failover;origin-{origin_vmid};origin-{origin_node}"
+    rc, out = run(["pct", "set", failover_vmid, "--tags", tags, "--onboot", "0"], 60)
+    if rc != 0:
+        raise Refused(f"pct set tags on {failover_vmid} failed: {out.strip()[-300:]}")
+
+    rc, out = run(["pct", "start", failover_vmid], 120)
+    if rc != 0:
+        raise Refused(f"pct start {failover_vmid} failed: {out.strip()[-300:]}")
+
+    ip = ""
+    deadline = time.monotonic() + IP_WAIT_SECONDS
+    while True:
+        ip = _guest_ip(failover_vmid)
+        if ip or time.monotonic() >= deadline:
+            break
+        time.sleep(IP_POLL_INTERVAL)
+
+    return {
+        "vmid": failover_vmid,
+        "origin_vmid": origin_vmid,
+        "origin_node": origin_node,
+        "node": socket.gethostname(),
+        "ip": ip,
+        "started": True,
+    }
+
+
+def guest_status(vmid: str) -> dict:
+    kind = guest_type(vmid)
+    running = guest_running(vmid, kind)
+    cfg = guest_config(vmid, kind)
+    tags = _parse_tags(cfg.get("tags"))
+    uptime: int | None = None
+    ip = ""
+    if running:
+        try:
+            uptime = int(pvesh(f"/nodes/{socket.gethostname()}/{kind}/{vmid}/status/current")["uptime"])
+        except (Refused, KeyError, TypeError, ValueError):
+            uptime = None
+        if kind == "lxc":
+            ip = _guest_ip(vmid)
+    return {
+        "vmid": vmid,
+        "type": kind,
+        "running": running,
+        "uptime": uptime,
+        "tags": tags,
+        "ip": ip,
+    }
+
+
+def _stop_lxc(vmid: str) -> None:
+    if not guest_running(vmid, "lxc"):
+        return
+    rc, _ = run(["pct", "shutdown", vmid, "--timeout", "30"], 60)
+    if rc == 0 and not guest_running(vmid, "lxc"):
+        return
+    rc, out = run(["pct", "stop", vmid], 60)
+    if rc != 0:
+        raise Refused(f"pct stop {vmid} failed: {out.strip()[-300:]}")
+
+
+def stop_failover(failover_vmid: str) -> dict:
+    _require_failover_lxc(failover_vmid)
+    _stop_lxc(failover_vmid)
+    return {"vmid": failover_vmid, "stopped": True}
+
+
+def _safe_join_inside_rootfs(rootfs: str, rel_container_path: str) -> str:
+    """Resolve rel_container_path inside rootfs, refusing any symlink that escapes rootfs."""
+    rootfs_real = os.path.realpath(rootfs)
+    cur = rootfs_real
+    for part in PurePosixPath(rel_container_path.lstrip("/")).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise Refused("invalid state path")
+        nxt = os.path.join(cur, part)
+        if os.path.islink(nxt):
+            resolved = os.path.realpath(nxt)
+            if os.path.commonpath([rootfs_real, resolved]) != rootfs_real:
+                raise Refused(f"symlink escapes container rootfs: {part}")
+            cur = resolved
+        else:
+            cur = nxt
+    final_real = os.path.realpath(cur)
+    if os.path.commonpath([rootfs_real, final_real]) != rootfs_real:
+        raise Refused("state path escapes container rootfs")
+    return cur
+
+
+def _parse_mount_path(out: str, vmid: str) -> str:
+    m = re.search(r"'([^']+)'", out)
+    if m:
+        return m.group(1)
+    return f"/var/lib/lxc/{vmid}/rootfs"
+
+
+def export_state(failover_vmid: str, agent_name: str) -> dict:
+    _require_failover_lxc(failover_vmid)
+    if not re.fullmatch(AGENT_NAME_RE, agent_name, re.ASCII):
+        raise Refused(f"invalid agent name {agent_name!r}")
+    if guest_running(failover_vmid, "lxc"):
+        raise Refused(f"failover LXC {failover_vmid} must be stopped before export-state")
+
+    target_rel, _ = _state_target(agent_name)
+    mounted = False
+    try:
+        rc, out = run(["pct", "mount", failover_vmid], 60)
+        if rc != 0:
+            raise Refused(f"pct mount {failover_vmid} failed: {out.strip()[-300:]}")
+        mounted = True
+        rootfs = _parse_mount_path(out, failover_vmid)
+
+        target_path = _safe_join_inside_rootfs(rootfs, target_rel)
+        if not os.path.isdir(target_path):
+            return {"vmid": failover_vmid, "agent": agent_name, "has_state": False, "tar_gz_b64": ""}
+
+        target_real = os.path.realpath(target_path)
+        buf = io.BytesIO()
+        file_count = 0
+        total_uncompressed = 0
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for dirpath, dirnames, filenames in os.walk(target_path, followlinks=False):
+                # Do not traverse symlinks to directories
+                safe_dirs = []
+                for d in sorted(dirnames):
+                    full_d = os.path.join(dirpath, d)
+                    if os.path.islink(full_d):
+                        resolved = os.path.realpath(full_d)
+                        if os.path.commonpath([target_real, resolved]) != target_real:
+                            raise Refused(f"symlink inside state dir escapes rootfs: {d}")
+                        continue
+                    safe_dirs.append(d)
+                dirnames[:] = safe_dirs
+
+                for fname in sorted(filenames):
+                    full_f = os.path.join(dirpath, fname)
+                    if os.path.islink(full_f):
+                        resolved = os.path.realpath(full_f)
+                        if os.path.commonpath([target_real, resolved]) != target_real:
+                            raise Refused(f"symlink inside state dir escapes rootfs: {fname}")
+                        continue  # never archive symlinks
+                    if not os.path.isfile(full_f):
+                        continue
+                    st = os.lstat(full_f)
+                    total_uncompressed += max(0, st.st_size)
+                    if total_uncompressed > MAX_UNCOMPRESSED_BYTES:
+                        raise Refused("uncompressed exported state exceeds safety limit")
+                    arcname = os.path.relpath(full_f, target_path).replace(os.sep, "/")
+                    if hasattr(tf, "inodes"):
+                        tf.inodes.clear()  # never emit LNKTYPE hardlinks
+                    tf.add(full_f, arcname=arcname, recursive=False)
+                    file_count += 1
+
+        if file_count == 0:
+            return {"vmid": failover_vmid, "agent": agent_name, "has_state": False, "tar_gz_b64": ""}
+
+        raw = buf.getvalue()
+        if len(raw) > MAX_STATE_BYTES:
+            raise Refused(f"exported state exceeds {MAX_STATE_BYTES // (1024 * 1024)} MiB limit ({len(raw)} bytes)")
+        return {
+            "vmid": failover_vmid,
+            "agent": agent_name,
+            "has_state": True,
+            "tar_gz_b64": base64.b64encode(raw).decode("ascii"),
+        }
+    finally:
+        if mounted:
+            run(["pct", "unmount", failover_vmid], 60)
+
+
+def validate_tar_bytes(raw: bytes) -> list[tarfile.TarInfo]:
+    """Strictly validate a gzipped tar archive streamingly before extracting anywhere."""
+    if not raw:
+        raise Refused("empty state archive")
+    if len(raw) > MAX_STATE_BYTES:
+        raise Refused(f"state archive exceeds {MAX_STATE_BYTES // (1024 * 1024)} MiB limit")
+    try:
+        tf = tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz")
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        raise Refused(f"invalid tar.gz archive: {exc}") from None
+
+    members: list[tarfile.TarInfo] = []
+    total_size = 0
+    with tf:
+        try:
+            while (m := tf.next()) is not None:
+                name = m.name
+                if not name or "\x00" in name:
+                    raise Refused(f"tar member has invalid name: {name!r}")
+                if name.startswith("/") or name.startswith("\\"):
+                    raise Refused(f"tar member has absolute path: {name!r}")
+                norm = name.replace("\\", "/")
+                first_seg = norm.split("/", 1)[0]
+                if ":" in first_seg:
+                    raise Refused(f"tar member has drive/colon prefix: {name!r}")
+                parts = PurePosixPath(norm).parts
+                if ".." in parts:
+                    raise Refused(f"tar member contains path traversal: {name!r}")
+                if m.issym() or m.islnk():
+                    raise Refused(f"tar member is a symlink or hardlink: {name!r}")
+                if m.isdev() or m.ischr() or m.isblk() or m.isfifo():
+                    raise Refused(f"tar member is a device or special file: {name!r}")
+                if not (m.isreg() or m.isdir()):
+                    raise Refused(f"unsupported tar member type for {name!r}")
+                if m.mode & 0o6000:
+                    raise Refused(f"tar member has setuid/setgid bit: {name!r}")
+                total_size += max(0, m.size)
+                if total_size > MAX_UNCOMPRESSED_BYTES:
+                    raise Refused("uncompressed state archive exceeds safety limit")
+                members.append(m)
+        except (tarfile.TarError, EOFError, OSError) as exc:
+            raise Refused(f"invalid tar.gz archive: {exc}") from None
+    return members
+
+
+def import_state(origin_vmid: str, agent_name: str, stdin_text: str | None = None) -> dict:
+    onum = int(origin_vmid)
+    if not (ORIGIN_MIN <= onum <= ORIGIN_MAX):
+        raise Refused(f"origin VMID {origin_vmid} must be between {ORIGIN_MIN} and {ORIGIN_MAX}")
+    if not re.fullmatch(AGENT_NAME_RE, agent_name, re.ASCII):
+        raise Refused(f"invalid agent name {agent_name!r}")
+    kind = guest_type(origin_vmid)
+    if kind != "lxc":
+        raise Refused(f"guest {origin_vmid} is {kind}, not an LXC")
+    cfg = guest_config(origin_vmid, "lxc")
+    tags = {t.lower() for t in _parse_tags(cfg.get("tags"))}
+    if "failover" in tags:
+        raise Refused(f"refusing import-state into failover-tagged LXC {origin_vmid}")
+    if not guest_running(origin_vmid, "lxc"):
+        raise Refused(f"origin LXC {origin_vmid} is not running")
+
+    b64_data = sys.stdin.read(MAX_B64_CHARS + 1) if stdin_text is None else stdin_text
+    if len(b64_data) > MAX_B64_CHARS:
+        raise Refused("base64 state payload exceeds size limit")
+    try:
+        raw = base64.b64decode(b64_data.strip(), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise Refused(f"invalid base64 state payload: {exc}") from None
+
+    members = validate_tar_bytes(raw)
+    file_count = sum(1 for m in members if m.isreg())
+
+    target_dir, owner = _state_target(agent_name)
+    service = f"{agent_name}.service"
+
+    rc_active, _ = run(["pct", "exec", origin_vmid, "--", "systemctl", "is-active", "--quiet", service], 30)
+    was_active = rc_active == 0
+    if was_active:
+        rc_stop, out_stop = run(["pct", "exec", origin_vmid, "--", "systemctl", "stop", service], 60)
+        if rc_stop != 0:
+            raise Refused(f"failed to stop {service} in {origin_vmid}: {out_stop.strip()[-200:]}")
+
+    try:
+        rc_mk, out_mk = run(["pct", "exec", origin_vmid, "--", "mkdir", "-p", target_dir], 30)
+        if rc_mk != 0:
+            raise Refused(f"mkdir {target_dir} in {origin_vmid} failed: {out_mk.strip()[-200:]}")
+
+        rc_tar, out_tar = run(
+            [
+                "pct", "exec", origin_vmid, "--", "tar", "-xzf", "-",
+                "--no-same-owner", "--no-same-permissions", "--unlink-first",
+                "-C", target_dir,
+            ],
+            timeout=180,
+            input_bytes=raw,
+        )
+        if rc_tar != 0:
+            raise Refused(f"tar extract into {origin_vmid}:{target_dir} failed: {out_tar.strip()[-200:]}")
+
+        rc_own, out_own = run(["pct", "exec", origin_vmid, "--", "chown", "-R", owner, target_dir], 60)
+        if rc_own != 0:
+            raise Refused(f"chown {owner} on {origin_vmid}:{target_dir} failed: {out_own.strip()[-200:]}")
+    except Exception:
+        if was_active:
+            run(["pct", "exec", origin_vmid, "--", "systemctl", "start", service], 60)
+        raise
+
+    rc_res, out_res = run(["pct", "exec", origin_vmid, "--", "systemctl", "restart", service], 60)
+    if rc_res != 0:
+        raise Refused(f"failed to restart {service} in {origin_vmid}: {out_res.strip()[-200:]}")
+
+    return {"vmid": origin_vmid, "agent": agent_name, "imported": True, "files": file_count}
+
+
+def destroy_failover(failover_vmid: str) -> dict:
+    _require_failover_lxc(failover_vmid)
+    _stop_lxc(failover_vmid)
+    rc, out = run(["pct", "destroy", failover_vmid, "--purge"], 120)
+    if rc != 0:
+        raise Refused(f"pct destroy {failover_vmid} failed: {out.strip()[-300:]}")
+    return {"vmid": failover_vmid, "destroyed": True}
+
+
+# request -> (function, full-match regex pattern per argument)
+COMMANDS = {
+    "cluster-status": (cluster_status, []),
+    "list-backups": (list_backups, [VMID_RE, STORAGE_RE]),
+    "restore-failover": (restore_failover, [VMID_RE, VMID_RE, NODE_RE, VOLID_RE, STORAGE_RE]),
+    "guest-status": (guest_status, [VMID_RE]),
+    "stop-failover": (stop_failover, [VMID_RE]),
+    "export-state": (export_state, [VMID_RE, AGENT_NAME_RE]),
+    "import-state": (import_state, [VMID_RE, AGENT_NAME_RE]),
+    "destroy-failover": (destroy_failover, [VMID_RE]),
+}
+
+
+def dispatch(command_line: str) -> dict:
+    words = command_line.split()
+    if not words or words[0] not in COMMANDS:
+        raise Refused(f"unknown request {words[0] if words else '(empty)'!r}")
+    fn, patterns = COMMANDS[words[0]]
+    args = words[1:]
+    if len(args) != len(patterns) or not all(re.fullmatch(p, a, re.ASCII) for p, a in zip(patterns, args)):
+        raise Refused(f"bad arguments for {words[0]}")
+    return fn(*args)
+
+
+def main() -> int:
+    try:
+        result, code = dispatch(os.environ.get("SSH_ORIGINAL_COMMAND", " ".join(sys.argv[1:]))), 0
+    except Refused as exc:
+        result, code = {"error": str(exc)}, 1
+    except subprocess.TimeoutExpired as exc:
+        result, code = {"error": f"timed out after {exc.timeout}s"}, 1
+    except Exception as exc:  # caller expects JSON, never a raw traceback
+        result, code = {"error": f"unexpected {type(exc).__name__}: {exc}"}, 1
+    print(json.dumps(result))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
