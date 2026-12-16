@@ -9,14 +9,14 @@ import tarfile
 import pytest
 import yaml
 
-from lxcmover_agent.__main__ import bus_tools
-from lxcmover_agent.bus import Approvals, Runtime, make_handler
-from lxcmover_agent.config import Config
-from lxcmover_agent.leader import Leader
-from lxcmover_agent.mover import Mover, discover_failovers, health_url_for
-from lxcmover_agent.notify import Notifier
-from lxcmover_agent.pve import Remote, RemoteError
-from lxcmover_agent.state import State
+from lxcmover.__main__ import bus_tools
+from lxcmover.bus import Approvals, Runtime, make_handler
+from lxcmover.config import Config
+from lxcmover.leader import Leader
+from lxcmover.mover import Mover, discover_failovers, health_url_for
+from lxcmover.notify import Notifier
+from lxcmover.pve import Remote, RemoteError
+from lxcmover.state import State
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -128,7 +128,7 @@ def test_cmd_cluster_status_and_reboot_lock(tmp_path, monkeypatch):
                 {"node": "pve2", "status": "offline", "cpu": 0.0, "maxcpu": 8, "mem": 0, "maxmem": 16, "uptime": 0},
             ]
             if kind == "node"
-            else [{"vmid": 201, "name": "unifi-health-agent", "node": "pve2", "type": "lxc", "status": "unknown", "tags": "agent"}]
+            else [{"vmid": 201, "name": "unifi-health", "node": "pve2", "type": "lxc", "status": "unknown", "tags": "agent"}]
         ),
     )
 
@@ -308,7 +308,7 @@ def test_cmd_stop_and_destroy_failover_guardrails(monkeypatch):
 def test_cmd_export_state_mounts_unmounts_and_packs(tmp_path, monkeypatch):
     cmd = load_node_cmd()
     rootfs = tmp_path / "rootfs"
-    state_dir = rootfs / "var" / "lib" / "unifi-health-agent"
+    state_dir = rootfs / "var" / "lib" / "unifi-health"
     state_dir.mkdir(parents=True)
     (state_dir / "state.json").write_text('{"ok": true}', encoding="utf-8")
 
@@ -325,7 +325,7 @@ def test_cmd_export_state_mounts_unmounts_and_packs(tmp_path, monkeypatch):
         return 0, ""
 
     monkeypatch.setattr(cmd, "run", fake_run)
-    res = cmd.dispatch("export-state 701 unifi-health-agent")
+    res = cmd.dispatch("export-state 701 unifi-health")
     assert res["has_state"] is True
     assert ["pct", "mount", "701"] in calls
     assert ["pct", "unmount", "701"] in calls
@@ -352,7 +352,7 @@ def test_cmd_export_state_mounts_unmounts_and_packs(tmp_path, monkeypatch):
     monkeypatch.setattr(cmd, "MAX_STATE_BYTES", 5)
     calls.clear()
     with pytest.raises(cmd.Refused, match="limit"):
-        cmd.dispatch("export-state 701 unifi-health-agent")
+        cmd.dispatch("export-state 701 unifi-health")
     assert ["pct", "unmount", "701"] in calls
 
     # Exceeding MAX_UNCOMPRESSED_BYTES incrementally is rejected and still unmounts
@@ -360,7 +360,7 @@ def test_cmd_export_state_mounts_unmounts_and_packs(tmp_path, monkeypatch):
     monkeypatch.setattr(cmd, "MAX_UNCOMPRESSED_BYTES", 4)
     calls.clear()
     with pytest.raises(cmd.Refused, match="uncompressed"):
-        cmd.dispatch("export-state 701 unifi-health-agent")
+        cmd.dispatch("export-state 701 unifi-health")
     assert ["pct", "unmount", "701"] in calls
 
 
@@ -373,14 +373,14 @@ def test_cmd_export_state_refuses_running_lxc(monkeypatch):
     monkeypatch.setattr(cmd, "run", lambda argv, *a, **kw: (calls.append(argv), (0, ""))[1])
 
     with pytest.raises(cmd.Refused, match="must be stopped"):
-        cmd.dispatch("export-state 701 unifi-health-agent")
+        cmd.dispatch("export-state 701 unifi-health")
     assert calls == []
 
 
 def test_cmd_export_state_clears_hardlink_inodes(tmp_path, monkeypatch):
     cmd = load_node_cmd()
     rootfs = tmp_path / "rootfs"
-    state_dir = rootfs / "var" / "lib" / "unifi-health-agent"
+    state_dir = rootfs / "var" / "lib" / "unifi-health"
     state_dir.mkdir(parents=True)
     f1 = state_dir / "a.txt"
     f1.write_text("same-content", encoding="utf-8")
@@ -399,7 +399,7 @@ def test_cmd_export_state_clears_hardlink_inodes(tmp_path, monkeypatch):
         lambda argv, *a, **kw: (0, f"mounted CT 701 in '{rootfs}'\n") if argv == ["pct", "mount", "701"] else (0, ""),
     )
 
-    res = cmd.dispatch("export-state 701 unifi-health-agent")
+    res = cmd.dispatch("export-state 701 unifi-health")
     members = cmd.validate_tar_bytes(base64.b64decode(res["tar_gz_b64"]))
     assert sorted(m.name for m in members) == ["a.txt", "b.txt"]
     assert all(m.isreg() and not m.islnk() for m in members)
@@ -481,19 +481,19 @@ def test_cmd_import_state_guardrails_and_chown(monkeypatch):
     monkeypatch.setattr(cmd, "guest_running", lambda v, k: True)
     for bad_vmid in ("112", "199", "300", "701"):
         with pytest.raises(cmd.Refused, match="200 and 299"):
-            cmd.import_state(bad_vmid, "unifi-health-agent", stdin_text=good_b64)
+            cmd.import_state(bad_vmid, "unifi-health", stdin_text=good_b64)
 
     # Refuses failover-tagged LXC even if VMID is in 200..299
     monkeypatch.setattr(cmd, "guest_config", lambda v, k: {"tags": "failover;origin-201;origin-pve2"})
     with pytest.raises(cmd.Refused, match="failover-tagged"):
-        cmd.import_state("201", "unifi-health-agent", stdin_text=good_b64)
+        cmd.import_state("201", "unifi-health", stdin_text=good_b64)
 
     # Refuses oversized base64 payload on bounded stdin read
     monkeypatch.setattr(cmd, "guest_config", lambda v, k: {"tags": "agent"})
     monkeypatch.setattr(cmd, "MAX_B64_CHARS", 16)
     monkeypatch.setattr(cmd.sys, "stdin", io.StringIO("A" * 100))
     with pytest.raises(cmd.Refused, match="size limit"):
-        cmd.import_state("201", "unifi-health-agent")
+        cmd.import_state("201", "unifi-health")
     monkeypatch.setattr(cmd, "MAX_B64_CHARS", (cmd.MAX_STATE_BYTES * 4 // 3) + 4096)
 
     # Refuses traversal archive before touching container
@@ -501,21 +501,21 @@ def test_cmd_import_state_guardrails_and_chown(monkeypatch):
     calls = []
     monkeypatch.setattr(cmd, "run", lambda argv, *a, **kw: (calls.append((argv, kw)), (0, ""))[1])
     with pytest.raises(cmd.Refused, match="traversal"):
-        cmd.import_state("201", "unifi-health-agent", stdin_text=bad_b64)
+        cmd.import_state("201", "unifi-health", stdin_text=bad_b64)
     assert calls == []
 
     # Happy path for standard agent (checks hardened tar flags + chown + service restart)
-    res = cmd.import_state("201", "unifi-health-agent", stdin_text=good_b64)
-    assert res == {"vmid": "201", "agent": "unifi-health-agent", "imported": True, "files": 1}
+    res = cmd.import_state("201", "unifi-health", stdin_text=good_b64)
+    assert res == {"vmid": "201", "agent": "unifi-health", "imported": True, "files": 1}
     argvs = [c[0] for c in calls]
-    assert ["pct", "exec", "201", "--", "systemctl", "stop", "unifi-health-agent.service"] in argvs
+    assert ["pct", "exec", "201", "--", "systemctl", "stop", "unifi-health.service"] in argvs
     assert [
         "pct", "exec", "201", "--", "tar", "-xzf", "-",
         "--no-same-owner", "--no-same-permissions", "--unlink-first",
-        "-C", "/var/lib/unifi-health-agent",
+        "-C", "/var/lib/unifi-health",
     ] in argvs
-    assert ["pct", "exec", "201", "--", "chown", "-R", "unifi-health-agent:unifi-health-agent", "/var/lib/unifi-health-agent"] in argvs
-    assert ["pct", "exec", "201", "--", "systemctl", "restart", "unifi-health-agent.service"] in argvs
+    assert ["pct", "exec", "201", "--", "chown", "-R", "unifi-health:unifi-health", "/var/lib/unifi-health"] in argvs
+    assert ["pct", "exec", "201", "--", "systemctl", "restart", "unifi-health.service"] in argvs
 
     # Happy path for uptime-kuma uses /opt/uptime-kuma/data and 1000:1000
     calls.clear()
@@ -643,7 +643,7 @@ def test_bus_health_endpoint_includes_extra_health():
     leader.active = True
     leader.peer_ok = True
     approvals = Approvals("lxcmover", [], mode="code")
-    handler_cls = make_handler("tok", {}, "lxcmover-agent", "1.0", approvals, extra_health_fn=leader.status)
+    handler_cls = make_handler("tok", {}, "lxcmover", "1.0", approvals, extra_health_fn=leader.status)
 
     sent = {}
     handler = object.__new__(handler_cls)
@@ -654,7 +654,7 @@ def test_bus_health_endpoint_includes_extra_health():
     assert sent["status"] == 200
     data = sent["body"]
     assert data["ok"] is True
-    assert data["agent"] == "lxcmover-agent"
+    assert data["agent"] == "lxcmover"
     assert data["role"] == "primary"
     assert data["active"] is True
     assert data["peer_ok"] is True
@@ -760,7 +760,7 @@ def test_mover_quorum_guard_and_reboot_lock_suppression(tmp_path):
             {"node": "pve3", "status": "online", "mem": 2, "maxmem": 16},
         ],
         "guests": [
-            {"vmid": 201, "name": "unifi-health-agent", "node": "pve2", "type": "lxc", "status": "unknown", "tags": "agent"},
+            {"vmid": 201, "name": "unifi-health", "node": "pve2", "type": "lxc", "status": "unknown", "tags": "agent"},
         ],
         "reboot_lock": {"active": False, "age": None, "node": ""},
     }
@@ -804,7 +804,7 @@ def test_mover_failover_timing_exclusions_balancing_and_health(tmp_path):
             {"vmid": 102, "name": "b", "node": "pve1", "type": "lxc", "status": "running", "tags": "agent"},
             {"vmid": 103, "name": "c", "node": "pve3", "type": "lxc", "status": "running", "tags": "agent"},
             # Offline node guests:
-            {"vmid": 201, "name": "unifi-health-agent", "node": "pve2", "type": "lxc", "status": "unknown", "tags": "agent"},
+            {"vmid": 201, "name": "unifi-health", "node": "pve2", "type": "lxc", "status": "unknown", "tags": "agent"},
             {"vmid": 202, "name": "uptime-kuma", "node": "pve2", "type": "lxc", "status": "unknown", "tags": "app"},
             {"vmid": 204, "name": "lxcmover-1", "node": "pve2", "type": "lxc", "status": "unknown", "tags": "agent"},  # excluded
             {"vmid": 205, "name": "lxcmover-2", "node": "pve2", "type": "lxc", "status": "unknown", "tags": "agent"},  # excluded
@@ -865,15 +865,15 @@ def test_mover_failback_full_state_sync_and_purge(tmp_path):
             {"node": "pve2", "status": "online", "mem": 4, "maxmem": 16},
         ],
         "guests": [
-            {"vmid": 201, "name": "unifi-health-agent", "node": "pve2", "type": "lxc", "status": "stopped", "tags": "agent"},
-            {"vmid": 701, "name": "unifi-health-agent", "node": "pve1", "type": "lxc", "status": "running",
+            {"vmid": 201, "name": "unifi-health", "node": "pve2", "type": "lxc", "status": "stopped", "tags": "agent"},
+            {"vmid": 701, "name": "unifi-health", "node": "pve1", "type": "lxc", "status": "running",
              "tags": "failover;origin-201;origin-pve2"},
         ],
         "reboot_lock": {"active": False, "age": None, "node": ""},
     }
     cluster = FakeMoverCluster(lambda: status)
     b64_payload = base64.b64encode(make_tar_gz([("state.json", b"{}", tarfile.REGTYPE)])).decode("ascii")
-    cluster.exported_state["701"] = {"vmid": "701", "agent": "unifi-health-agent", "has_state": True, "tar_gz_b64": b64_payload}
+    cluster.exported_state["701"] = {"vmid": "701", "agent": "unifi-health", "has_state": True, "tar_gz_b64": b64_payload}
     cluster.origin_status_seq["201"] = [
         {"vmid": "201", "type": "lxc", "running": False, "ip": ""},
         {"vmid": "201", "type": "lxc", "running": True, "ip": "192.0.2.91"},
@@ -892,10 +892,10 @@ def test_mover_failback_full_state_sync_and_purge(tmp_path):
     ops = [(host, req, args) for host, req, args, _ in cluster.calls]
     assert ops == [
         ("pve1", "stop-failover", ("701",)),
-        ("pve1", "export-state", ("701", "unifi-health-agent")),
+        ("pve1", "export-state", ("701", "unifi-health")),
         ("pve2", "guest-status", ("201",)),
         ("pve2", "guest-status", ("201",)),
-        ("pve2", "import-state", ("201", "unifi-health-agent")),
+        ("pve2", "import-state", ("201", "unifi-health")),
         ("pve1", "destroy-failover", ("701",)),
     ]
     # Verify tar_gz_b64 passed on stdin to import-state
@@ -912,7 +912,7 @@ def test_mover_failback_two_phase_stops_all_before_export(tmp_path, monkeypatch)
     leader = Leader("primary", "", clock=clock)
 
     beats = []
-    monkeypatch.setattr("lxcmover_agent.mover.health.beat", lambda name, within: beats.append((name, within)))
+    monkeypatch.setattr("lxcmover.mover.health.beat", lambda name, within: beats.append((name, within)))
 
     status = {
         "quorate": True,
@@ -923,9 +923,9 @@ def test_mover_failback_two_phase_stops_all_before_export(tmp_path, monkeypatch)
             {"node": "pve3", "status": "online", "mem": 4, "maxmem": 16},
         ],
         "guests": [
-            {"vmid": 201, "name": "unifi-health-agent", "node": "pve2", "type": "lxc", "status": "running", "tags": "agent"},
+            {"vmid": 201, "name": "unifi-health", "node": "pve2", "type": "lxc", "status": "running", "tags": "agent"},
             {"vmid": 202, "name": "uptime-kuma", "node": "pve2", "type": "lxc", "status": "running", "tags": "app"},
-            {"vmid": 701, "name": "unifi-health-agent", "node": "pve1", "type": "lxc", "status": "running",
+            {"vmid": 701, "name": "unifi-health", "node": "pve1", "type": "lxc", "status": "running",
              "tags": "failover;origin-201;origin-pve2"},
             {"vmid": 702, "name": "uptime-kuma", "node": "pve3", "type": "lxc", "status": "running",
              "tags": "failover;origin-202;origin-pve2"},
@@ -1010,8 +1010,8 @@ def test_mover_failback_keeps_failover_when_origin_unhealthy(tmp_path):
             {"node": "pve2", "status": "online", "mem": 4, "maxmem": 16},
         ],
         "guests": [
-            {"vmid": 201, "name": "unifi-health-agent", "node": "pve2", "type": "lxc", "status": "running", "tags": "agent"},
-            {"vmid": 701, "name": "unifi-health-agent", "node": "pve1", "type": "lxc", "status": "running",
+            {"vmid": 201, "name": "unifi-health", "node": "pve2", "type": "lxc", "status": "running", "tags": "agent"},
+            {"vmid": 701, "name": "unifi-health", "node": "pve1", "type": "lxc", "status": "running",
              "tags": "failover;origin-201;origin-pve2"},
         ],
         "reboot_lock": {"active": False, "age": None, "node": ""},
@@ -1103,7 +1103,7 @@ def test_mover_standby_skips_until_promoted(tmp_path):
             {"node": "pve2", "status": "offline", "mem": 0, "maxmem": 16},
         ],
         "guests": [
-            {"vmid": 201, "name": "unifi-health-agent", "node": "pve2", "type": "lxc", "status": "unknown", "tags": "agent"},
+            {"vmid": 201, "name": "unifi-health", "node": "pve2", "type": "lxc", "status": "unknown", "tags": "agent"},
         ],
         "reboot_lock": {"active": False, "age": None, "node": ""},
     }
@@ -1142,7 +1142,7 @@ def test_pve_remote_passes_stdin_data():
         return P()
 
     remote = Remote({"pve1": "192.0.2.11"}, "/k", "/kh", runner=fake_runner)
-    res = remote.call("pve1", "import-state", "201", "unifi-health-agent", stdin_data="YWJj")
+    res = remote.call("pve1", "import-state", "201", "unifi-health", stdin_data="YWJj")
     assert res == {"imported": True, "files": 1}
     assert seen["kwargs"]["input"] == "YWJj"
 
@@ -1173,7 +1173,7 @@ def test_workflows_parse_and_support_dual_instance_lxc():
 
 
 def test_main_scheduler_does_not_consume_runtime_wake():
-    src = (ROOT / "lxcmover_agent" / "__main__.py").read_text(encoding="utf-8")
+    src = (ROOT / "lxcmover" / "__main__.py").read_text(encoding="utf-8")
     assert "runtime.wake.wait" not in src
     assert "runtime.wake.clear" not in src
     assert "time.sleep(30)" in src

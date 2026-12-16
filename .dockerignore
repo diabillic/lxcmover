@@ -1,5 +1,5 @@
 *
 !requirements.txt
-!lxcmover_agent/
+!lxcmover/
 **/__pycache__
 **/*.pyc

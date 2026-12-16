@@ -1,4 +1,4 @@
-# lxcmover-agent
+# lxcmover
 
 Automatic Proxmox LXC high-availability failover (via Proxmox Backup Server restore) and state-synced failback, designed to run as an active/standby pair across two Proxmox nodes.
 
@@ -21,7 +21,7 @@ Automatic Proxmox LXC high-availability failover (via Proxmox Backup Server rest
 Install [`node/lxcmover-cmd`](node/lxcmover-cmd) at `/usr/local/sbin/lxcmover-cmd` (`chmod 0755`) on every Proxmox node and pin the agent's SSH public key in `/root/.ssh/authorized_keys`:
 
 ```text
-command="/usr/local/sbin/lxcmover-cmd",restrict ssh-ed25519 AAAA... lxcmover-agent
+command="/usr/local/sbin/lxcmover-cmd",restrict ssh-ed25519 AAAA... lxcmover
 ```
 
 Allowed commands (strict regex validation, JSON-only stdout):
@@ -36,13 +36,13 @@ Allowed commands (strict regex validation, JSON-only stdout):
 
 ## MCP Tools & Health Endpoint
 
-- `GET /health` returns `{"ok": true, "agent": "lxcmover-agent", "role": "...", "active": true/false, "peer_ok": true/false/null, "peer_down_seconds": 0}`.
+- `GET /health` returns `{"ok": true, "agent": "lxcmover", "role": "...", "active": true/false, "peer_ok": true/false/null, "peer_down_seconds": 0}`.
 - Read-only MCP tools: `agent_status`, `agent_last_diagnosis`, `agent_run_check`, `mover_status`, `mover_list_failovers`.
 - Approval-gated destructive MCP tools: `mover_failover_guest`, `mover_failback_guest`.
 
 ## Dual-Instance Deployment
 
-Set `AGENT_HOST` to a comma-separated list of LXC addresses (e.g., `192.0.2.51,192.0.2.52`). One push to `main` deploys to both instances. Keep instance-specific `LXCMOVER_ROLE` and `LXCMOVER_PEER_URL` in each LXC's `/etc/agents/lxcmover-agent.lxc` via `EXTRA_ENV` so shared `agent.env` stays identical across both hosts.
+Set `AGENT_HOST` to a comma-separated list of LXC addresses (e.g., `192.0.2.51,192.0.2.52`). One push to `main` deploys to both instances. Keep instance-specific `LXCMOVER_ROLE` and `LXCMOVER_PEER_URL` in each LXC's `/etc/agents/lxcmover.lxc` via `EXTRA_ENV` so shared `agent.env` stays identical across both hosts.
 
 ## Local Development & Tests
 

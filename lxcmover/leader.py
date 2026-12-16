@@ -1,4 +1,4 @@
-"""Active/standby leader election between two lxcmover-agent instances.
+"""Active/standby leader election between two lxcmover instances.
 
 - Primary is active whenever the Proxmox cluster is quorate.
 - Standby probes PEER_URL each cycle and promotes to active ONLY when the peer has been

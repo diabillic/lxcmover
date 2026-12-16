@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: deploy-lxcmover-agent
+  group: deploy-lxcmover
   cancel-in-progress: false
 
 jobs:
@@ -43,7 +43,7 @@ jobs:
     runs-on: [self-hosted, proxmox]
     env:
       AGENT_HOST: ${{ vars.AGENT_HOST }}
-      AGENT_NAME: lxcmover-agent
+      AGENT_NAME: lxcmover
       DEPLOY_TARGET: ${{ vars.DEPLOY_TARGET || 'lxc' }}
       BUS_HOST_PORT: ${{ vars.BUS_HOST_PORT }}
     steps:
@@ -76,7 +76,7 @@ jobs:
           [ -n "$PVE_NODES" ] || { echo "::error::repo variable PVE_NODES is not set"; exit 1; }
           [ -f Dockerfile ] || { echo "::error::no Dockerfile found"; exit 1; }
           mkdir -p stage/context
-          cp -r lxcmover_agent requirements.txt Dockerfile .dockerignore stage/context/
+          cp -r lxcmover requirements.txt Dockerfile .dockerignore stage/context/
           (umask 077; : > stage/agent.env)
           for v in ALERT_RELAY_URL ALERT_TOKEN PVE_NODES TIMEZONE \
                    BACKUP_STORAGE RESTORE_STORAGE DOWN_MINUTES POLL_SECONDS \

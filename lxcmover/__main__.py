@@ -1,4 +1,4 @@
-"""Entry point: python -m lxcmover_agent [--once]."""
+"""Entry point: python -m lxcmover [--once]."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from .notify import Notifier
 from .pve import Cluster
 from .state import State
 
-log = logging.getLogger("lxcmover_agent")
+log = logging.getLogger("lxcmover")
 
 
 def bus_tools(mover: Mover, runtime: Runtime) -> list[BusTool]:
@@ -90,14 +90,14 @@ def main() -> None:
             cfg.bus_port,
             cfg.bus_token,
             bus_tools(mover, runtime),
-            "lxcmover-agent",
+            "lxcmover",
             approvals,
             extra_health_fn=leader.status,
         )
         health.endpoint("agent bus", f"http://127.0.0.1:{cfg.bus_port}/health")
 
     log.info(
-        "Starting lxcmover-agent: role=%s peer=%s nodes=%s down=%sm poll=%ss backup=%s restore=%s bus=%s",
+        "Starting lxcmover: role=%s peer=%s nodes=%s down=%sm poll=%ss backup=%s restore=%s bus=%s",
         cfg.role,
         cfg.peer_url or "none",
         ",".join(cfg.nodes),

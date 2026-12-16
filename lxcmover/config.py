@@ -35,8 +35,8 @@ DEFAULT_FAILOVER_TAGS = ("agent", "app")
 @dataclass
 class Config:
     nodes: dict[str, str]  # Proxmox node name -> SSH address
-    ssh_key: str = "/var/lib/lxcmover-agent/.ssh/id_ed25519"
-    known_hosts: str = "/var/lib/lxcmover-agent/known_hosts"
+    ssh_key: str = "/var/lib/lxcmover/.ssh/id_ed25519"
+    known_hosts: str = "/var/lib/lxcmover/known_hosts"
     timezone: str = "UTC"
 
     # Failover / failback policy
@@ -55,7 +55,7 @@ class Config:
     peer_down_seconds: int = 120
 
     # State & notifications
-    state_path: str = "/var/lib/lxcmover-agent/state.json"
+    state_path: str = "/var/lib/lxcmover/state.json"
     notify_urls: list[str] = field(default_factory=list)
     renotify_hours: int = 24
 
